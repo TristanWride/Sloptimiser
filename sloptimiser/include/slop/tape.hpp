@@ -8,9 +8,8 @@
 #include <concepts>
 #include <cstdint>
 #include <type_traits>
-#include <vector>
-#include <algorithm>
 #include <ranges>
+#include <vector>
 
 namespace slop {
 
@@ -34,9 +33,16 @@ struct Tape {
     std::vector< IndexType > indices_;
     std::vector< OpType > opTypes_;
 
+    // Variables hold a pointer to their tape, so the tape must stay put.
+    constexpr Tape() = default;
+    Tape( const Tape& ) = delete;
+    Tape( Tape&& ) = delete;
+    Tape& operator=( const Tape& ) = delete;
+    Tape& operator=( Tape&& ) = delete;
+
     [[nodiscard]] constexpr Variable<Tape<Floating>, Floating> Var( const Floating& value );
-    [[nodiscard]] constexpr const Floating& GetGrad( const VarType& var) const noexcept;
-    [[nodiscard]] constexpr const Floating& GetGrad( IndexType ix ) const noexcept;
+    [[nodiscard]] constexpr Floating GetGrad( const VarType& var) const noexcept;
+    [[nodiscard]] constexpr Floating GetGrad( IndexType ix ) const noexcept;
     constexpr void Backward( const VarType& var );
 };
 
@@ -52,53 +58,72 @@ template <class Floating>
 }
 
 template <class Floating>
-[[nodiscard]] constexpr const Floating& Tape<Floating>::GetGrad( const VarType& var ) const noexcept {
+[[nodiscard]] constexpr Floating Tape<Floating>::GetGrad( const VarType& var ) const noexcept {
     return GetGrad( var.id_ );
 }
 
 template <class Floating>
-[[nodiscard]] constexpr const Floating& Tape<Floating>::GetGrad( IndexType ix ) const noexcept {
+[[nodiscard]] constexpr Floating Tape<Floating>::GetGrad( IndexType ix ) const noexcept {
     return grads_[ ix ];
 }
 
 template <class Floating>
 constexpr void Tape<Floating>::Backward( const typename Tape<Floating>::VarType& var ) {
+    // Reset so repeated calls do not accumulate onto previous results.
+    std::ranges::fill( grads_, static_cast<Floating>( 0 ) );
     grads_[ var.id_ ] = static_cast<Floating>( 1 );
+    // Operations whose output was created after var cannot contribute to it.
+    // They are skipped (not just multiplied by a zero gradient) so that
+    // infinite partials do not turn into NaN.
+    const auto contributes = [&]( IndexType outIx ) { return outIx <= var.id_; };
     auto indexPtr = indices_.rbegin();
     auto partialPtr = partials_.rbegin();
     for ( auto opPtr = opTypes_.rbegin(); opPtr != opTypes_.rend(); ++opPtr ) {
         switch ( *opPtr ) {
         case OpType::UNARY_OP: {
-            const auto rgrad = grads_[ *indexPtr++ ];
+            const auto outIx = *indexPtr++;
+            const auto rgrad = grads_[ outIx ];
             const auto partial = *partialPtr++; const auto ix = *indexPtr++;
-            grads_[ ix ] += rgrad * partial;
+            if ( contributes( outIx ) ) {
+                grads_[ ix ] += rgrad * partial;
+            }
             break;
         }
         case OpType::BINARY_OP: {
-            const auto rgrad = grads_[ *indexPtr++ ];
+            const auto outIx = *indexPtr++;
+            const auto rgrad = grads_[ outIx ];
             const auto ypartial = *partialPtr++; const auto yix = *indexPtr++;
             const auto xpartial = *partialPtr++; const auto xix = *indexPtr++;
-            grads_[ yix ] += rgrad * ypartial;
-            grads_[ xix ] += rgrad * xpartial;
+            if ( contributes( outIx ) ) {
+                grads_[ yix ] += rgrad * ypartial;
+                grads_[ xix ] += rgrad * xpartial;
+            }
             break;
         }
         case OpType::TERNARY_OP: {
-            const auto rgrad = grads_[ *indexPtr++ ];
+            const auto outIx = *indexPtr++;
+            const auto rgrad = grads_[ outIx ];
             const auto zpartial = *partialPtr++; const auto zix = *indexPtr++;
             const auto ypartial = *partialPtr++; const auto yix = *indexPtr++;
             const auto xpartial = *partialPtr++; const auto xix = *indexPtr++;
-            grads_[ zix ] += rgrad * zpartial;
-            grads_[ yix ] += rgrad * ypartial;
-            grads_[ xix ] += rgrad * xpartial;
+            if ( contributes( outIx ) ) {
+                grads_[ zix ] += rgrad * zpartial;
+                grads_[ yix ] += rgrad * ypartial;
+                grads_[ xix ] += rgrad * xpartial;
+            }
             break;
         }
         case OpType::NARY_OP: {
             const auto n = *indexPtr++;
-            const auto& rgrad = grads_[ *indexPtr++ ];
-            for ( auto i = 0u; i < n; ++i ) {
+            const auto outIx = *indexPtr++;
+            const auto rgrad = grads_[ outIx ];
+            const auto active = contributes( outIx );
+            for ( IndexType i = 0; i < n; ++i ) {
                 const auto partial = *partialPtr++;
                 const auto ix = *indexPtr++;
-                grads_[ ix ] += rgrad * partial;
+                if ( active ) {
+                    grads_[ ix ] += rgrad * partial;
+                }
             }
             break;
         }
@@ -116,6 +141,9 @@ constexpr void Tape<Floating>::Backward( const typename Tape<Floating>::VarType&
         const auto arg1name_ = p_ ## arg1name_.value_; \
         const auto arg2name_ = p_ ## arg2name_.value_; \
         const auto tape = p_ ## arg1name_.tape_; \
+        if ( tape != p_ ## arg2name_.tape_ ) { \
+            util::fail( "Cannot combine variables from different tapes in {}", #name_ ); \
+        } \
         auto ret = tape->Var( ( valueexpr_) ); \
         tape->partials_.insert( tape->partials_.cend(), { partial1_, partial2_ } ); \
         tape->indices_.insert( tape->indices_.cend(), { p_ ## arg1name_.id_, p_ ## arg2name_.id_, ret.id_ } ); \
@@ -189,7 +217,7 @@ DEFINE_BINOP_CLHS( pow, x, y, std::pow(x, y), std::log( x ) * std::pow( x, y ) )
     }
 
 DEFINE_UNOP( operator-, x, -x, (static_cast<Floating>(-1)) )
-DEFINE_UNOP( exp, x, std::exp(x), x)
+DEFINE_UNOP( exp, x, std::exp(x), std::exp(x) )
 DEFINE_UNOP( log, x, std::log(x), 1 / x)
 DEFINE_UNOP( sqrt, x, std::sqrt(x), 1 / (2 * std::sqrt(x)) )
 

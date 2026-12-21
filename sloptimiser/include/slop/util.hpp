@@ -6,7 +6,7 @@
 #include <source_location>
 #include <type_traits>
 
-namespace util {
+namespace slop::util {
 
 struct Failure {};
 

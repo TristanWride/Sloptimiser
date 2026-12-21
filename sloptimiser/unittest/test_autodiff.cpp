@@ -9,8 +9,10 @@
 #include <tuple>
 #include <format>
 #include <cassert>
+#include <cmath>
+#include <numbers>
+#include <type_traits>
 
-static constexpr double PRECISE_EPS = std::numeric_limits<double>::epsilon();
 static constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
 static constexpr double INF = std::numeric_limits<double>::infinity();
 
@@ -81,7 +83,7 @@ TEST( TestHelper, GetDimsHelper ) {
             auto res = std::apply( [&] ( const auto&... values ) { return func_(values...); }, vars ); \
             t.Backward(res); \
             auto grads = std::apply([&] ( const auto&... vars ) { return std::array{ vars.Grad()... }; }, vars); \
-            EXPECT_THAT( grads, ::testing::Pointwise( ::testing::NanSensitiveDoubleNear(PRECISE_EPS), expected )); \
+            EXPECT_THAT( grads, ::testing::Pointwise( ::testing::NanSensitiveDoubleEq(), expected )); \
         } \
     }
 
@@ -99,7 +101,7 @@ TEST( TestHelper, GetDimsHelper ) {
             t.Backward(res); \
             auto grads = std::apply([&] ( const auto&... vars ) { return std::array{ vars.Grad()... }; }, vars); \
             auto expected = std::apply([&] (const auto&... values ) { return expectedFunc_( values... ); }, input ); \
-            EXPECT_THAT( grads, ::testing::Pointwise( ::testing::NanSensitiveDoubleNear(PRECISE_EPS), expected )); \
+            EXPECT_THAT( grads, ::testing::Pointwise( ::testing::NanSensitiveDoubleEq(), expected )); \
         } \
     }
 
@@ -141,3 +143,97 @@ TEST_FUNCTION_GRADS_MATCH( MSE, mse, mseresidual, {
   { 0.0, NaN, INF },
   { 0.0, 0.0, 0.0 }
 })
+
+// Expected gradients for the remaining operations. Named functions are used
+// because braces inside a macro argument do not protect commas.
+constexpr auto minusGrad( double, double ) { return std::array{ 1.0, -1.0 }; }
+constexpr auto divideGrad( double x, double y ) { return std::array{ 1 / y, -x / ( y * y ) }; }
+auto powGrad( double x, double y ) { return std::array{ y * std::pow( x, y - 1 ), std::log( x ) * std::pow( x, y ) }; }
+constexpr auto negateGrad( double ) { return std::array{ -1.0 }; }
+auto expGrad( double x ) { return std::array{ std::exp( x ) }; }
+constexpr auto logGrad( double x ) { return std::array{ 1 / x }; }
+auto sqrtGrad( double x ) { return std::array{ 1 / ( 2 * std::sqrt( x ) ) }; }
+
+TEST_FUNCTION_GRADS_MATCH( Minus, []( auto a, auto b ) { return a - b; }, minusGrad, {
+    { 3.0, 6.0 }, { 9.0, -2.0 }, { INF, NaN }
+})
+
+TEST_FUNCTION_GRADS_MATCH( Divide, []( auto a, auto b ) { return a / b; }, divideGrad, {
+    { 3.0, 6.0 }, { 9.0, -2.0 }, { 8.0, 2.54 }, { 1.0, 0.0 }
+})
+
+TEST_FUNCTION_GRADS_MATCH( Pow, []( auto a, auto b ) { return pow( a, b ); }, powGrad, {
+    { 3.0, 2.0 }, { 2.0, 0.5 }, { 8.0, -1.5 }, { 1.0, 3.0 }
+})
+
+TEST_FUNCTION_GRADS_MATCH( Negate, []( auto a ) { return -a; }, negateGrad, {
+    { 3.0 }, { -2.0 }, { 0.0 }
+})
+
+TEST_FUNCTION_GRADS_MATCH( Exp, []( auto a ) { return exp( a ); }, expGrad, {
+    { 0.0 }, { 1.0 }, { -2.5 }, { 3.7 }
+})
+
+TEST_FUNCTION_GRADS_MATCH( Log, []( auto a ) { return log( a ); }, logGrad, {
+    { 1.0 }, { 0.5 }, { 10.0 }, { 0.0 }
+})
+
+TEST_FUNCTION_GRADS_MATCH( Sqrt, []( auto a ) { return sqrt( a ); }, sqrtGrad, {
+    { 1.0 }, { 4.0 }, { 2.0 }, { 0.25 }
+})
+
+// Constant on the right-hand side.
+TEST_FUNCTION_GRADS( PlusConstRhs, []( auto a ) { return a + 2.0; }, { { { 3.0 }, { 1.0 } } })
+TEST_FUNCTION_GRADS( MinusConstRhs, []( auto a ) { return a - 2.0; }, { { { 3.0 }, { 1.0 } } })
+TEST_FUNCTION_GRADS( MultiplyConstRhs, []( auto a ) { return a * 2.0; }, { { { 3.0 }, { 2.0 } } })
+TEST_FUNCTION_GRADS( DivideConstRhs, []( auto a ) { return a / 4.0; }, { { { 3.0 }, { 0.25 } } })
+TEST_FUNCTION_GRADS( PowConstRhs, []( auto a ) { return pow( a, 3.0 ); }, { { { 2.0 }, { 12.0 } } })
+
+// Constant on the left-hand side.
+TEST_FUNCTION_GRADS( PlusConstLhs, []( auto a ) { return 2.0 + a; }, { { { 3.0 }, { 1.0 } } })
+TEST_FUNCTION_GRADS( MinusConstLhs, []( auto a ) { return 2.0 - a; }, { { { 3.0 }, { -1.0 } } })
+TEST_FUNCTION_GRADS( MultiplyConstLhs, []( auto a ) { return 2.0 * a; }, { { { 3.0 }, { 2.0 } } })
+TEST_FUNCTION_GRADS( DivideConstLhs, []( auto a ) { return 8.0 / a; }, { { { 2.0 }, { -2.0 } } })
+TEST_FUNCTION_GRADS( PowConstLhs, []( auto a ) { return pow( 2.0, a ); }, { { { 3.0 }, { 8.0 * std::numbers::ln2 } } })
+
+TEST( Backward, RepeatedCallsDoNotAccumulate ) {
+    auto t = slop::Tape<double>{};
+    auto x = t.Var( 3.0 );
+    auto y = x * x;
+    t.Backward( y );
+    t.Backward( y );
+    EXPECT_DOUBLE_EQ( x.Grad(), 6.0 );
+}
+
+TEST( Backward, DifferentOutputsAreIndependent ) {
+    auto t = slop::Tape<double>{};
+    auto x = t.Var( 3.0 );
+    auto y = x * x;
+    auto z = 5.0 * x;
+    t.Backward( y );
+    EXPECT_DOUBLE_EQ( x.Grad(), 6.0 );
+    t.Backward( z );
+    EXPECT_DOUBLE_EQ( x.Grad(), 5.0 );
+}
+
+TEST( Backward, LaterOpsWithInfinitePartialsAreIgnored ) {
+    auto t = slop::Tape<double>{};
+    auto x = t.Var( 0.0 );
+    auto y = x + 1.0;
+    [[maybe_unused]] auto z = log( x ); // partial is 1/0 = inf
+    t.Backward( y );
+    EXPECT_DOUBLE_EQ( x.Grad(), 1.0 );
+}
+
+TEST( Tape, MixingTapesFails ) {
+    auto t1 = slop::Tape<double>{};
+    auto t2 = slop::Tape<double>{};
+    auto x = t1.Var( 1.0 );
+    auto y = t2.Var( 2.0 );
+    EXPECT_THROW( (void)( x + y ), slop::util::Failure );
+}
+
+TEST( Tape, IsNotCopyableOrMovable ) {
+    static_assert( !std::is_copy_constructible_v< slop::Tape<double> > );
+    static_assert( !std::is_move_constructible_v< slop::Tape<double> > );
+}
