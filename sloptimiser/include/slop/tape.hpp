@@ -15,6 +15,12 @@ namespace slop {
 
 using IndexType = uint64_t;
 
+// Gradients start at -0 rather than +0: under IEEE 754, -0 is the additive
+// identity (-0 + x == x for every x, including -0), whereas +0 + -0 == +0
+// would lose the sign of a -0 contribution.
+template <class Floating>
+inline constexpr Floating GradZero = -static_cast<Floating>( 0 );
+
 template < class Tape, class Floating >
 struct Variable {
     Tape * tape_;
@@ -49,7 +55,7 @@ struct Tape {
 template <class Floating>
 [[nodiscard]] constexpr Variable<Tape<Floating>, Floating> Tape<Floating>::Var( const Floating& value ) {
     const auto id = grads_.size();
-    grads_.emplace_back();
+    grads_.emplace_back( GradZero<Floating> );
     return typename Tape<Floating>::VarType{ 
         .tape_ = this, 
         .value_ = value, 
@@ -70,7 +76,7 @@ template <class Floating>
 template <class Floating>
 constexpr void Tape<Floating>::Backward( const typename Tape<Floating>::VarType& var ) {
     // Reset so repeated calls do not accumulate onto previous results.
-    std::ranges::fill( grads_, static_cast<Floating>( 0 ) );
+    std::ranges::fill( grads_, GradZero<Floating> );
     grads_[ var.id_ ] = static_cast<Floating>( 1 );
     // Operations whose output was created after var cannot contribute to it.
     // They are skipped (not just multiplied by a zero gradient) so that

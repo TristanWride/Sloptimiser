@@ -8,7 +8,9 @@
 #include <limits>
 #include <tuple>
 #include <format>
+#include <bit>
 #include <cassert>
+#include <cstdint>
 #include <cmath>
 #include <numbers>
 #include <type_traits>
@@ -67,7 +69,24 @@ TEST( TestHelper, GetDimsHelper ) {
 }
 
 
-#define TEST_FUNCTION_GRADS( name_, func_, ... ) \
+// IEEE 754 requires + - * / and sqrt to be correctly rounded, so gradients
+// built only from those operations must match exactly, bit for bit. This
+// includes the sign of zero. NaN payloads are not specified, so any NaN
+// matches any NaN.
+MATCHER( BitIdentical, "is bit-identical to" ) {
+    const double actual = std::get<0>( arg );
+    const double expected = std::get<1>( arg );
+    if ( std::isnan( actual ) && std::isnan( expected ) ) {
+        return true;
+    }
+    return std::bit_cast<std::uint64_t>( actual ) == std::bit_cast<std::uint64_t>( expected );
+}
+
+// For results that go through libm (exp, log, pow) or compare different but
+// mathematically equal formulas, which IEEE does not pin down exactly.
+inline auto WithinUlps() { return ::testing::NanSensitiveDoubleEq(); }
+
+#define TEST_FUNCTION_GRADS( name_, matcher_, func_, ... ) \
     TEST ( BasicFunction, Test ## name_ ) { \
         static constexpr auto dims = GetDims< double, 3 >(__VA_ARGS__); \
         static constexpr auto arity = std::get<2>(dims); \
@@ -76,24 +95,24 @@ TEST( TestHelper, GetDimsHelper ) {
             std::array<double, arity> \
         > > inputExpected = __VA_ARGS__; \
         for ( const auto& [ input, expected ] : inputExpected ) { \
-            auto msg = std::format("Input of {}", input); \
+            auto msg = std::format("Input of {::a}", input); \
             SCOPED_TRACE(msg); \
             auto t = slop::Tape<double>{}; \
             auto vars = std::apply([&] ( const auto&... values ) { return std::array{ t.Var(values)... }; }, input); \
             auto res = std::apply( [&] ( const auto&... values ) { return func_(values...); }, vars ); \
             t.Backward(res); \
             auto grads = std::apply([&] ( const auto&... vars ) { return std::array{ vars.Grad()... }; }, vars); \
-            EXPECT_THAT( grads, ::testing::Pointwise( ::testing::NanSensitiveDoubleEq(), expected )); \
+            EXPECT_THAT( grads, ::testing::Pointwise( matcher_, expected )); \
         } \
     }
 
-#define TEST_FUNCTION_GRADS_MATCH( name_, func_, expectedFunc_, ... ) \
+#define TEST_FUNCTION_GRADS_MATCH( name_, matcher_, func_, expectedFunc_, ... ) \
     TEST ( BasicFunction, Test ## name_ ) { \
         static constexpr auto dims = GetDims<double, 2>(__VA_ARGS__); \
         static constexpr auto arity = std::get<1>(dims); \
         std::vector< std::array<double, arity> > inputs = __VA_ARGS__; \
         for ( const auto& input : inputs ) { \
-            auto msg = std::format("Input of {}", input); \
+            auto msg = std::format("Input of {::a}", input); \
             SCOPED_TRACE(msg); \
             auto t = slop::Tape<double>{}; \
             auto vars = std::apply([&] ( const auto&... values ) { return std::array{ t.Var(values)... }; }, input); \
@@ -101,23 +120,27 @@ TEST( TestHelper, GetDimsHelper ) {
             t.Backward(res); \
             auto grads = std::apply([&] ( const auto&... vars ) { return std::array{ vars.Grad()... }; }, vars); \
             auto expected = std::apply([&] (const auto&... values ) { return expectedFunc_( values... ); }, input ); \
-            EXPECT_THAT( grads, ::testing::Pointwise( ::testing::NanSensitiveDoubleEq(), expected )); \
+            EXPECT_THAT( grads, ::testing::Pointwise( matcher_, expected )); \
         } \
     }
 
 
-TEST_FUNCTION_GRADS( Plus, []( auto a, auto b ) { return a + b; }, {
+TEST_FUNCTION_GRADS( Plus, BitIdentical(), []( auto a, auto b ) { return a + b; }, {
     { { 3.0,  6.0 }, { 1.0, 1.0 } },
     { { 9.0, -2.0 }, { 1.0, 1.0 } },
     { { 8.0, 2.54 }, { 1.0, 1.0 } },
-    { { INF,  NaN }, { 1.0, 1.0 } } 
+    { { INF,  NaN }, { 1.0, 1.0 } },
+    { { 0.0, -0.0 }, { 1.0, 1.0 } }
 })
 
-TEST_FUNCTION_GRADS( Multiply, []( auto a, auto b ) { return a * b; }, {
+TEST_FUNCTION_GRADS( Multiply, BitIdentical(), []( auto a, auto b ) { return a * b; }, {
     { { 3.0,  6.0 }, { 6.0, 3.0  } },
     { { 9.0, -2.0 }, { -2.0, 9.0 } },
     { { 8.0, 2.54 }, { 2.54, 8.0 } },
-    { { INF,  NaN }, { NaN, INF  } } 
+    { { INF,  NaN }, { NaN, INF  } },
+    { { -0.0, 5.0 }, { 5.0, -0.0 } },
+    { { 0.0, -3.0 }, { -3.0, 0.0 } },
+    { { 0.1, 0.2 }, { 0.2, 0.1 } }
 })
 
 constexpr auto mse( auto a, auto b, auto c ) {
@@ -134,7 +157,7 @@ constexpr auto mseresidual( auto a, auto b, auto c ) {
     return std::array{ r(a, 3), r(b, 3), r(c, 3) }; 
 }
 
-TEST_FUNCTION_GRADS_MATCH( MSE, mse, mseresidual, {
+TEST_FUNCTION_GRADS_MATCH( MSE, WithinUlps(), mse, mseresidual, {
   { 3.0, 3.0, 3.0 },
   { 9.0, 1.0, -3.0 },
   { 3.0, 3.0, 0.0 },
@@ -154,47 +177,49 @@ auto expGrad( double x ) { return std::array{ std::exp( x ) }; }
 constexpr auto logGrad( double x ) { return std::array{ 1 / x }; }
 auto sqrtGrad( double x ) { return std::array{ 1 / ( 2 * std::sqrt( x ) ) }; }
 
-TEST_FUNCTION_GRADS_MATCH( Minus, []( auto a, auto b ) { return a - b; }, minusGrad, {
-    { 3.0, 6.0 }, { 9.0, -2.0 }, { INF, NaN }
+TEST_FUNCTION_GRADS_MATCH( Minus, BitIdentical(), []( auto a, auto b ) { return a - b; }, minusGrad, {
+    { 3.0, 6.0 }, { 9.0, -2.0 }, { INF, NaN }, { -0.0, 0.0 }
 })
 
-TEST_FUNCTION_GRADS_MATCH( Divide, []( auto a, auto b ) { return a / b; }, divideGrad, {
-    { 3.0, 6.0 }, { 9.0, -2.0 }, { 8.0, 2.54 }, { 1.0, 0.0 }
+TEST_FUNCTION_GRADS_MATCH( Divide, BitIdentical(), []( auto a, auto b ) { return a / b; }, divideGrad, {
+    { 3.0, 6.0 }, { 9.0, -2.0 }, { 8.0, 2.54 }, { 1.0, 0.0 }, { 0.1, 0.3 }, { -0.0, 7.0 }, { 0.0, -7.0 }
 })
 
-TEST_FUNCTION_GRADS_MATCH( Pow, []( auto a, auto b ) { return pow( a, b ); }, powGrad, {
+TEST_FUNCTION_GRADS_MATCH( Pow, WithinUlps(), []( auto a, auto b ) { return pow( a, b ); }, powGrad, {
     { 3.0, 2.0 }, { 2.0, 0.5 }, { 8.0, -1.5 }, { 1.0, 3.0 }
 })
 
-TEST_FUNCTION_GRADS_MATCH( Negate, []( auto a ) { return -a; }, negateGrad, {
-    { 3.0 }, { -2.0 }, { 0.0 }
+TEST_FUNCTION_GRADS_MATCH( Negate, BitIdentical(), []( auto a ) { return -a; }, negateGrad, {
+    { 3.0 }, { -2.0 }, { 0.0 }, { -0.0 }
 })
 
-TEST_FUNCTION_GRADS_MATCH( Exp, []( auto a ) { return exp( a ); }, expGrad, {
+TEST_FUNCTION_GRADS_MATCH( Exp, WithinUlps(), []( auto a ) { return exp( a ); }, expGrad, {
     { 0.0 }, { 1.0 }, { -2.5 }, { 3.7 }
 })
 
-TEST_FUNCTION_GRADS_MATCH( Log, []( auto a ) { return log( a ); }, logGrad, {
+TEST_FUNCTION_GRADS_MATCH( Log, WithinUlps(), []( auto a ) { return log( a ); }, logGrad, {
     { 1.0 }, { 0.5 }, { 10.0 }, { 0.0 }
 })
 
-TEST_FUNCTION_GRADS_MATCH( Sqrt, []( auto a ) { return sqrt( a ); }, sqrtGrad, {
-    { 1.0 }, { 4.0 }, { 2.0 }, { 0.25 }
+TEST_FUNCTION_GRADS_MATCH( Sqrt, BitIdentical(), []( auto a ) { return sqrt( a ); }, sqrtGrad, {
+    { 1.0 }, { 4.0 }, { 2.0 }, { 0.25 }, { 0.1 }, { 3.0 }, { 0.0 }, { INF }
 })
 
 // Constant on the right-hand side.
-TEST_FUNCTION_GRADS( PlusConstRhs, []( auto a ) { return a + 2.0; }, { { { 3.0 }, { 1.0 } } })
-TEST_FUNCTION_GRADS( MinusConstRhs, []( auto a ) { return a - 2.0; }, { { { 3.0 }, { 1.0 } } })
-TEST_FUNCTION_GRADS( MultiplyConstRhs, []( auto a ) { return a * 2.0; }, { { { 3.0 }, { 2.0 } } })
-TEST_FUNCTION_GRADS( DivideConstRhs, []( auto a ) { return a / 4.0; }, { { { 3.0 }, { 0.25 } } })
-TEST_FUNCTION_GRADS( PowConstRhs, []( auto a ) { return pow( a, 3.0 ); }, { { { 2.0 }, { 12.0 } } })
+TEST_FUNCTION_GRADS( PlusConstRhs, BitIdentical(), []( auto a ) { return a + 2.0; }, { { { 3.0 }, { 1.0 } } })
+TEST_FUNCTION_GRADS( MinusConstRhs, BitIdentical(), []( auto a ) { return a - 2.0; }, { { { 3.0 }, { 1.0 } } })
+TEST_FUNCTION_GRADS( MultiplyConstRhs, BitIdentical(), []( auto a ) { return a * 2.0; }, { { { 3.0 }, { 2.0 } } })
+TEST_FUNCTION_GRADS( DivideConstRhs, BitIdentical(), []( auto a ) { return a / 4.0; }, { { { 3.0 }, { 0.25 } } })
+TEST_FUNCTION_GRADS( DivideConstRhsInexact, BitIdentical(), []( auto a ) { return a / 3.0; }, { { { 3.0 }, { 1.0 / 3.0 } } })
+TEST_FUNCTION_GRADS( MultiplyConstRhsNegZero, BitIdentical(), []( auto a ) { return a * -0.0; }, { { { 3.0 }, { -0.0 } } })
+TEST_FUNCTION_GRADS( PowConstRhs, WithinUlps(), []( auto a ) { return pow( a, 3.0 ); }, { { { 2.0 }, { 12.0 } } })
 
 // Constant on the left-hand side.
-TEST_FUNCTION_GRADS( PlusConstLhs, []( auto a ) { return 2.0 + a; }, { { { 3.0 }, { 1.0 } } })
-TEST_FUNCTION_GRADS( MinusConstLhs, []( auto a ) { return 2.0 - a; }, { { { 3.0 }, { -1.0 } } })
-TEST_FUNCTION_GRADS( MultiplyConstLhs, []( auto a ) { return 2.0 * a; }, { { { 3.0 }, { 2.0 } } })
-TEST_FUNCTION_GRADS( DivideConstLhs, []( auto a ) { return 8.0 / a; }, { { { 2.0 }, { -2.0 } } })
-TEST_FUNCTION_GRADS( PowConstLhs, []( auto a ) { return pow( 2.0, a ); }, { { { 3.0 }, { 8.0 * std::numbers::ln2 } } })
+TEST_FUNCTION_GRADS( PlusConstLhs, BitIdentical(), []( auto a ) { return 2.0 + a; }, { { { 3.0 }, { 1.0 } } })
+TEST_FUNCTION_GRADS( MinusConstLhs, BitIdentical(), []( auto a ) { return 2.0 - a; }, { { { 3.0 }, { -1.0 } } })
+TEST_FUNCTION_GRADS( MultiplyConstLhs, BitIdentical(), []( auto a ) { return 2.0 * a; }, { { { 3.0 }, { 2.0 } } })
+TEST_FUNCTION_GRADS( DivideConstLhs, BitIdentical(), []( auto a ) { return 8.0 / a; }, { { { 2.0 }, { -2.0 } } })
+TEST_FUNCTION_GRADS( PowConstLhs, WithinUlps(), []( auto a ) { return pow( 2.0, a ); }, { { { 3.0 }, { 8.0 * std::numbers::ln2 } } })
 
 TEST( Backward, RepeatedCallsDoNotAccumulate ) {
     auto t = slop::Tape<double>{};
